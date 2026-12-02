@@ -993,7 +993,7 @@ function updateScnExplorer() {
 }
 async function openScn(file) {
  try {
-  if (file.size > 50 * 1024 * 1024) throw new Error('Legfeljebb 50 MB-os SCN nyitható meg.');
+  // No arbitrary size cap. Processing depends on available memory.
   $('fileHint').textContent = 'SCN bináris objektumadatok feldolgozása…';
   const buffer=await file.arrayBuffer();
   const decoded = decodeScn(buffer);
@@ -1031,7 +1031,7 @@ async function openFiles(files) {
  try {
   let result;
   if (extension === 'skp') {
-   if (file.size > 75 * 1024 * 1024) throw new Error('Az SKP legfeljebb 75 MB lehet a biztonságos helyi feldolgozáshoz.');
+   // No arbitrary SKP cap. Large models may require substantial RAM.
    $('fileHint').textContent = 'SketchUp geometria, komponensek és textúrák feldolgozása…';
    // OpenSKP returns glTF Y-up geometry in metres. Keep the original
    // component hierarchy in the generated instanced GLB.
