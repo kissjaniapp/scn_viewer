@@ -115,3 +115,9 @@ assert "kivalogatott.step" in js
 assert "writeReconstructedBoxStep(model,meshes,mmPerUnit)" in js
 assert "$('saveStepModel').disabled=false" in js
 assert "button.disabled=!model;" in js
+
+# Large SKP and SCN files are not blocked by arbitrary MB caps.
+assert 'Az SKP legfeljebb 75 MB' not in js
+assert 'Legfeljebb 50 MB-os SCN' not in js
+assert 'file.size > 75 * 1024 * 1024' not in js
+assert 'file.size > 50 * 1024 * 1024' not in js
