@@ -262,6 +262,10 @@ function toggleEdges(enabled) {
  invalidate();
 }
 function disposeModel() {
+ clearGeometrySelection();
+ for(const entry of geometryUndo){entry.g.dispose();entry.next.dispose();}
+ geometryUndo=[];geometryUndoButton.disabled=true;
+ if(geometryEditMode)setGeometryMode(false);
  clearSelection();
  savedMeasures = [];
  refreshSavedMeasureList();
@@ -578,6 +582,7 @@ function hideSelectedObject() {
 // Parent removal includes all descendants; individual hidden children remain
 // independently removable even in nested SCN/SketchUp assemblies.
 function deleteUncheckedObjects() {
+ clearGeometrySelection();geometryUndo=[];geometryUndoButton.disabled=true;
  if(!model) return notify('Előbb nyiss meg egy rajzot!');
  const roots=uncheckedRoots(model,hiddenObjects);
  if(!roots.length) return notify('Nincs kikapcsolt objektum.');
@@ -1144,7 +1149,7 @@ function selectionDetails() {
      selectedMesh.userData.scnRole === 'catalog-part' ?
      'FIGYELEM: a kiválasztott oldal/tető/polc csupán a katalógusobjektum külső méreteiből becsült 3D vázlatelem! Nem valódi alkatrész vagy szabászméret.' :
      'Katalógus- vagy geometriai objektum: az eredeti részletek nem garantáltak.') :
-     'Az alkatrész saját geometriájának méretei. Több alkatrész összevont 3D hálóját a Viewer nem tudja különválasztani.' };
+     'Az alkatrész saját geometriájának méretei. Összevont háló elkülönülő részeihez használd a geometriai kijelölést.' };
  }
  const { object, inferred } = findCabinetGroup(selectedMesh);
  let box = getSelectionBounds(object);
@@ -1492,6 +1497,7 @@ function renderMeasure() {
 }
 function clearMeasure() { snapPoints = []; hoveredSnap=null; clearPointGraphics(); renderMeasure(); }
 function toggleMeasure(force) {
+ if(geometryEditMode && force!==false && (force===true||!measureEnabled)){geometryEditMode=false;clearGeometrySelection();geometryModeButton.classList.remove('active');geometryModeButton.textContent='Geometriai rész kijelölése';}
  measureEnabled = typeof force === 'boolean' ? force : !measureEnabled;
  $('measureToggle').classList.toggle('active', measureEnabled);
  $('measureToggle').textContent = measureEnabled ? '✓ Mérés bekapcsolva' : '📏 Mérés bekapcsolása';
@@ -1517,6 +1523,7 @@ renderer.domElement.addEventListener('pointerup', event => {
  const distance = Math.hypot(event.clientX - activePointer.x, event.clientY - activePointer.y);
  activePointer = null;
  if (distance > 5) return;
+ if(geometryEditMode){pickGeometryPart(pickHit(event));return;}
  if (!measureEnabled) {
   const hit = pickHit(event);
   setSelection(hit?.object || null);
@@ -1534,8 +1541,164 @@ renderer.domElement.addEventListener('pointerup', event => {
  renderMeasure();
  if (snapPoints.length===2) notify('Mért hossz: '+format(measuredDistance()*mmPerUnit)+' mm');
 });
-$('selectionType').addEventListener('change', () => { refreshSelection(); toggleMeasure(false); });
-$('clearSelection').addEventListener('click', clearSelection);
+
+// Select actual mesh geometry independently of cabinet hierarchy.
+let geometryEditMode=false;
+let geometrySelection=null;
+let geometryUndo=[];
+const geometryModeButton=document.createElement('button');
+geometryModeButton.className='full';
+geometryModeButton.textContent='Geometriai rész kijelölése';
+$('hideSelected').before(geometryModeButton);
+const geometryDeleteButton=document.createElement('button');
+geometryDeleteButton.className='full delete-unchecked';
+geometryDeleteButton.textContent='Kijelölt geometria törlése';
+geometryDeleteButton.disabled=true;
+geometryModeButton.after(geometryDeleteButton);
+const geometryUndoButton=document.createElement('button');
+geometryUndoButton.className='full';
+geometryUndoButton.textContent='Geometriai törlés visszavonása';
+geometryUndoButton.disabled=true;
+geometryDeleteButton.after(geometryUndoButton);
+function clearGeometrySelection(){
+ if(geometrySelection){
+  scene.remove(geometrySelection.overlay);
+  geometrySelection.overlay.geometry.dispose();
+  geometrySelection.overlay.material.dispose();
+ }
+ geometrySelection=null;
+ geometryDeleteButton.disabled=true;
+ invalidate();
+}
+function geometryComponent(g, face){
+ const p=g.attributes.position, idx=g.index;
+ const n=idx?idx.count:p.count;
+ if(n%3 || face<0 || face>=n/3)return null;
+ const parent=new Int32Array(n/3);
+ for(let i=0;i<parent.length;i++)parent[i]=i;
+ const find=i=>{while(parent[i]!==i){parent[i]=parent[parent[i]];i=parent[i];}return i;};
+ const edges=new Map();
+ const vertexKeys=new Map();
+ const ids=new Int32Array(p.count);
+ for(let i=0;i<p.count;i++){
+  const k=[p.getX(i),p.getY(i),p.getZ(i)].join(',');
+  if(!vertexKeys.has(k))vertexKeys.set(k,i);
+  ids[i]=vertexKeys.get(k);
+ }
+ const at=i=>idx?idx.getX(i):i;
+ for(let f=0;f<parent.length;f++){
+  for(let j=0;j<3;j++){
+   const a=ids[at(f*3+j)],b=ids[at(f*3+(j+1)%3)];
+   if(a===b)continue;
+   const k=a<b?a+':'+b:b+':'+a;
+   if(edges.has(k))parent[find(f)]=find(edges.get(k));
+   else edges.set(k,f);
+  }
+ }
+ const root=find(face), selected=new Uint8Array(parent.length);
+ for(let i=0;i<parent.length;i++)selected[i]=find(i)===root?1:0;
+ return selected;
+}
+// Preserve all vertex attributes and material groups; compact unused vertices.
+function geometrySubset(g, mask, keepSelected){
+ const out=new THREE.BufferGeometry(), old=g.index;
+ const remap=new Map(), vertices=[], indices=[];
+ const groups=g.groups.length?g.groups:[{start:0,count:mask.length*3,materialIndex:0}];
+ for(const group of groups){
+  const start=indices.length;
+  for(let i=group.start;i+2<Math.min(group.start+group.count,mask.length*3);i+=3){
+   if(Boolean(mask[i/3])!==keepSelected)continue;
+   for(let j=0;j<3;j++){
+    const v=old?old.getX(i+j):i+j;
+    if(!remap.has(v)){remap.set(v,vertices.length);vertices.push(v);}
+    indices.push(remap.get(v));
+   }
+  }
+  if(indices.length>start && g.groups.length)out.addGroup(start,indices.length-start,group.materialIndex);
+ }
+ for(const [name,a] of Object.entries(g.attributes)){
+  const source=a.isInterleavedBufferAttribute?a.data.array:a.array;
+  const arr=new source.constructor(vertices.length*a.itemSize);
+  for(let i=0;i<vertices.length;i++)for(let j=0;j<a.itemSize;j++)
+   arr[i*a.itemSize+j]=source[a.isInterleavedBufferAttribute?vertices[i]*a.data.stride+a.offset+j:vertices[i]*a.itemSize+j];
+  out.setAttribute(name,new THREE.BufferAttribute(arr,a.itemSize,a.normalized));
+ }
+ out.setIndex(indices);
+ out.computeBoundingBox();out.computeBoundingSphere();
+ return out;
+}
+function setGeometryMode(on){
+ clearGeometrySelection();
+ geometryEditMode=on;
+ geometryModeButton.classList.toggle('active',on);
+ geometryModeButton.textContent=on?'✓ Geometriai kijelölés aktív':'Geometriai rész kijelölése';
+ if(on){toggleMeasure(false);clearSelection();$('modeStatus').textContent='Geometriai rész kijelölése';}
+ else toggleMeasure(false);
+}
+function pickGeometryPart(hit){
+ clearGeometrySelection();
+ if(!hit)return;
+ const mesh=hit.object,g=mesh.geometry;
+ if(model.userData.nativeScn||model.userData.nativeStep||mesh.isInstancedMesh||mesh.isSkinnedMesh||Object.keys(g.morphAttributes).length){
+  return notify('Ehhez a CAD vagy példányosított objektumhoz használd a hagyományos objektumtörlést.');
+ }
+ const mask=geometryComponent(g,hit.faceIndex);
+ if(!mask)return notify('Nem választható ki háromszögháló.');
+ const part=geometrySubset(g,mask,true);
+ const overlay=new THREE.Mesh(part,new THREE.MeshBasicMaterial({color:0xff7138,side:THREE.DoubleSide,transparent:true,opacity:.65,depthWrite:false,polygonOffset:true,polygonOffsetFactor:-2,polygonOffsetUnits:-2}));
+ mesh.updateWorldMatrix(true,false);
+ overlay.matrix.copy(mesh.matrixWorld);overlay.matrixAutoUpdate=false;
+ scene.add(overlay);
+ geometrySelection={mesh,g,mask,overlay};
+ geometryDeleteButton.disabled=false;
+ notify('Narancssárga geometriai rész kijelölve. Ellenőrizd, majd töröld.');
+ invalidate();
+}
+function refreshGeometryEdit(){
+ clearSelection();clearMeasure();savedMeasures=[];refreshSavedMeasureList();
+ boundsCache=new WeakMap();partSizeCache=new WeakMap();meshCountCache=new WeakMap();
+ renderStructureTree();refreshHiddenObjects();refitCameraToVisibleObjects();
+ toggleEdges($('showEdges').checked);
+ geometryUndoButton.disabled=!geometryUndo.length;
+ invalidate();
+}
+geometryModeButton.addEventListener('click',()=>setGeometryMode(!geometryEditMode));
+geometryDeleteButton.addEventListener('click',()=>{
+ const sel=geometrySelection;
+ if(!sel||!model||sel.mesh.geometry!==sel.g||!model.getObjectById(sel.mesh.id))return;
+ if(!window.confirm('Biztosan törlöd a narancssárgával kijelölt geometriai részt?'))return;
+ const {mesh,g,mask}=sel;
+ clearGeometrySelection();clearEdges();
+ const next=geometrySubset(g,mask,false);
+ const parent=mesh.parent;
+ const removed=next.index.count===0 && !!parent && mesh.children.length===0;
+ geometryUndo.push({mesh,g,next,parent,removed});
+ if(removed){parent.remove(mesh);hiddenObjects.delete(mesh);}
+ else mesh.geometry=next;
+ refreshGeometryEdit();
+ notify('Geometriai rész törölve. A GLB menthető.');
+});
+function undoGeometryDelete(){
+ clearGeometrySelection();
+ const entry=geometryUndo.pop();
+ if(!entry)return;
+ clearEdges();
+ if(entry.removed && entry.parent && model.getObjectById(entry.parent.id))entry.parent.add(entry.mesh);
+ else if(model.getObjectById(entry.mesh.id))entry.mesh.geometry=entry.g;
+ entry.next.dispose();
+ refreshGeometryEdit();
+ notify('Geometriai törlés visszavonva.');
+}
+geometryUndoButton.addEventListener('click',undoGeometryDelete);
+document.addEventListener('keydown',event=>{
+ if(['INPUT','SELECT','TEXTAREA'].includes(event.target?.tagName))return;
+ if(geometryEditMode && event.key==='Delete' && geometrySelection){event.preventDefault();geometryDeleteButton.click();}
+ if((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==='z'&&geometryUndo.length){event.preventDefault();undoGeometryDelete();}
+ if(geometryEditMode&&event.key==='Escape')setGeometryMode(false);
+});
+
+$('selectionType').addEventListener('change', () => { if(geometryEditMode)setGeometryMode(false); refreshSelection(); toggleMeasure(false); });
+$('clearSelection').addEventListener('click', ()=>{clearGeometrySelection();clearSelection();});
 $('toggleTree').addEventListener('click', ()=>$('structureSidebar').classList.toggle('mobile-hidden'));
 $('expandTree').addEventListener('click', ()=>{for(const [object] of treeNodeElements) setTreeNodeExpanded(object,true);});
 $('collapseTree').addEventListener('click', ()=>{for(const [object] of treeNodeElements) setTreeNodeExpanded(object,false);});
